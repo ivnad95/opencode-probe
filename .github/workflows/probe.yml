@@ -1,5 +1,7 @@
 name: probe
-on: [push, workflow_dispatch]
+on:
+  push:
+  workflow_dispatch:
 jobs:
   p:
     runs-on: ubuntu-latest
@@ -8,30 +10,13 @@ jobs:
         env:
           CFG: ${{ secrets.OPENCODE_CONFIG_JSON }}
         run: |
-          python3 - "$CFG" <<'PY'
-import json, sys, subprocess
-cfg = json.loads(sys.argv[1])
-for pid, p in cfg.get("provider", {}).items():
-    opts = p.get("options", {})
-    base = opts.get("baseURL", "")
-    key = opts.get("apiKey", "")
-    if "127.0.0.1" in base or "0.0.0.0" in base or not base:
-        continue
-    hdr = ["-H", f"Authorization: Bearer {key}"] if key else []
-    try:
-        out = subprocess.run(["curl", "-sS", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}", base + "/models", *hdr], capture_output=True, text=True, timeout=30)
-        print(f"{pid:12s} models={out.stdout or out.stderr.strip()}")
-    except Exception as e:
-        print(f"{pid:12s} ERR {e}")
-PY
-      - name: tokenrouter chat probe
-        if: always()
-        env:
-          CFG: ${{ secrets.OPENCODE_CONFIG_JSON }}
-        run: |
-          K=$(python3 -c "import json,sys;print(json.loads(sys.argv[1])['provider'].get('tokenrouter',{}).get('options',{}).get('apiKey',''))" "$CFG")
+          echo "$CFG" > /tmp/cfg.json
+          jq -r '.provider | to_entries[] | [.key, .value.options.baseURL, (.value.options.apiKey // "")] | @tsv' /tmp/cfg.json | while IFS="$(printf '\t')" read -r pid base key; do
+            case "$base" in *127.0.0.1*|*0.0.0.0*|"") continue;; esac
+            code=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' "$base/models" -H "Authorization: Bearer $key" 2>/dev/null || echo ERR)
+            echo "$pid models=$code"
+          done
+          K=$(jq -r '.provider.tokenrouter.options.apiKey // ""' /tmp/cfg.json)
           echo "keylen=${#K}"
-          curl -sS -m 40 -o /tmp/r.json -w 'chat=%{http_code}\n' https://api.tokenrouter.com/v1/chat/completions \
-            -H "Authorization: Bearer $K" -H 'Content-Type: application/json' \
-            -d '{"model":"deepseek/deepseek-v4.1-flash-1017-free","messages":[{"role":"user","content":"say ok"}],"max_tokens":8}' || true
+          curl -sS -m 30 -o /tmp/r.json -w 'chat=%{http_code}\n' https://api.tokenrouter.com/v1/chat/completions -H "Authorization: Bearer $K" -H 'Content-Type: application/json' -d '{"model":"deepseek/deepseek-v4.1-flash-1017-free","messages":[{"role":"user","content":"say ok"}],"max_tokens":8}' || true
           head -c 300 /tmp/r.json
